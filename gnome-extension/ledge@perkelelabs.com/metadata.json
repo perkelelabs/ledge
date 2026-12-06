@@ -1,0 +1,15 @@
+{
+  "uuid": "ledge@perkelelabs.com",
+  "name": "Ledge",
+  "description": "Floating drop shelf, live notifications, and quick recent-files tray for GNOME Wayland, with always-reachable Files in Cmd+Tab.",
+  "url": "https://perkelelabs.com",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "version-name": "0.1.0"
+}

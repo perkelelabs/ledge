@@ -1,0 +1,13 @@
+.ledge-panel-box {
+    spacing: 4px;
+}
+
+.ledge-panel-badge {
+    background-color: #62a0ea;
+    color: #16161a;
+    border-radius: 999px;
+    padding: 0 5px;
+    font-size: 10px;
+    font-weight: 700;
+    margin-left: 2px;
+}

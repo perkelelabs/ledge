@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ledge
+Comment=Floating drop shelf and quick recent-files tray
+Exec=ledge toggle
+Icon=folder-drag-accept-symbolic
+Terminal=false
+Categories=Utility;FileTools;
+StartupNotify=false

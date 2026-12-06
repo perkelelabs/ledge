@@ -1,0 +1,13 @@
+[package]
+name = "ledge"
+version = "0.1.0"
+edition = "2021"
+description = "Floating drop shelf and quick recent-files tray for GNOME Wayland"
+license = "MIT"
+
+[dependencies]
+gtk4 = { version = "0.9", features = ["v4_14"] }
+libc = "0.2"
+
+[profile.release]
+strip = true
