@@ -1,12 +1,14 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
+use gtk4::glib::translate::ToGlibPtr;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, CssProvider,
@@ -15,8 +17,8 @@ use gtk4::{
 };
 
 use crate::core::{
-    classify_path, format_relative_age, format_size, Effect, Event, ItemKind, NotificationItem,
-    RecentFilter, ShelfItem, ShelfState,
+    classify_path, fit_drag_icon_size, format_relative_age, format_size, Effect, Event,
+    InternalDragSource, ItemKind, NotificationItem, RecentFilter, ShelfItem, ShelfState,
 };
 use crate::notifications::{
     activate_notification, clear_notifications, dismiss_notification, fetch_notifications,
@@ -32,7 +34,9 @@ use crate::staging::{
 
 const MAX_RECENT_SCAN: usize = 40;
 const MAX_RECENT_VISIBLE: usize = 10;
-const MAX_THUMB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_THUMB_BYTES: u64 = 32 * 1024 * 1024;
+const THUMB_DECODE_MAX_PX: i32 = 144;
+const DRAG_ICON_MAX_PX: i32 = 72;
 
 const CSS: &str = r#"
 window.ledge-window {
@@ -132,6 +136,25 @@ button.ledge-clear-link {
 
 button.ledge-clear-link:hover {
     background-color: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+}
+
+button.ledge-undo-btn {
+    background: none;
+    background-color: rgba(98, 160, 234, 0.16);
+    border: 1px solid rgba(98, 160, 234, 0.34);
+    box-shadow: none;
+    padding: 1px 7px;
+    min-height: 20px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #b7d5ff;
+}
+
+button.ledge-undo-btn:hover {
+    background-color: rgba(98, 160, 234, 0.28);
+    border-color: rgba(98, 160, 234, 0.55);
     color: #ffffff;
 }
 
@@ -335,6 +358,12 @@ button.ledge-filter-btn.active {
     color: rgba(242, 242, 245, 0.45);
     padding: 8px 4px;
 }
+
+.ledge-drag-preview {
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background-color: rgba(20, 20, 24, 0.90);
+}
 "#;
 
 pub struct LedgeController {
@@ -354,6 +383,7 @@ pub struct LedgeController {
     notif_badge_label: Label,
     pin_button: Button,
     clear_button: Button,
+    undo_button: Button,
     notif_section: GtkBox,
     notif_list_box: GtkBox,
     notif_sep: Separator,
@@ -477,10 +507,27 @@ impl LedgeController {
         let left_col = GtkBox::new(Orientation::Vertical, 4);
         left_col.set_size_request(300, -1);
 
+        let shelf_header = GtkBox::new(Orientation::Horizontal, 6);
         let shelf_heading = Label::new(Some("SHELF"));
         shelf_heading.set_halign(Align::Start);
+        shelf_heading.set_hexpand(true);
         shelf_heading.add_css_class("ledge-section-label");
-        left_col.append(&shelf_heading);
+
+        let undo_button = Button::new();
+        undo_button.add_css_class("ledge-undo-btn");
+        let undo_inner = GtkBox::new(Orientation::Horizontal, 4);
+        let undo_icon = Image::from_icon_name("edit-undo-symbolic");
+        undo_icon.set_pixel_size(12);
+        let undo_lbl = Label::new(Some("Undo"));
+        undo_inner.append(&undo_icon);
+        undo_inner.append(&undo_lbl);
+        undo_button.set_child(Some(&undo_inner));
+        undo_button.set_tooltip_text(Some("Restore removed shelf items (Ctrl+Z)"));
+        undo_button.set_visible(false);
+
+        shelf_header.append(&shelf_heading);
+        shelf_header.append(&undo_button);
+        left_col.append(&shelf_header);
 
         let shelf_box = GtkBox::new(Orientation::Vertical, 0);
         shelf_box.add_css_class("ledge-shelf-container");
@@ -579,6 +626,7 @@ impl LedgeController {
             notif_badge_label,
             pin_button: pin_button.clone(),
             clear_button: clear_button.clone(),
+            undo_button: undo_button.clone(),
             notif_section,
             notif_list_box,
             notif_sep,
@@ -616,18 +664,13 @@ impl LedgeController {
         {
             let c = Rc::clone(&ctrl);
             clear_button.connect_clicked(move |_| {
-                let staged_paths: Vec<PathBuf> = c
-                    .state
-                    .borrow()
-                    .items
-                    .iter()
-                    .filter(|i| i.is_staged)
-                    .map(|i| i.path.clone())
-                    .collect();
-                for p in staged_paths {
-                    cleanup_staged_file(&p);
-                }
                 c.dispatch(Event::ShelfCleared);
+            });
+        }
+        {
+            let c = Rc::clone(&ctrl);
+            undo_button.connect_clicked(move |_| {
+                c.dispatch(Event::UndoRequested);
             });
         }
         {
@@ -652,13 +695,18 @@ impl LedgeController {
             });
         }
 
-        // Escape hides window
+        // Escape hides window; Ctrl+Z (or Cmd+Z via lnxmac) undoes shelf removal
         let key_ctrl = EventControllerKey::new();
         {
             let c = Rc::clone(&ctrl);
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 if key == gdk::Key::Escape {
                     c.dispatch(Event::HideRequested);
+                    glib::Propagation::Stop
+                } else if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                    && matches!(key, gdk::Key::z | gdk::Key::Z)
+                {
+                    c.dispatch(Event::UndoRequested);
                     glib::Propagation::Stop
                 } else {
                     glib::Propagation::Proceed
@@ -724,7 +772,12 @@ impl LedgeController {
         });
     }
 
-    pub fn render_snapshot_to_png(self: &Rc<Self>, out_path: PathBuf, with_demo_notifs: bool) {
+    pub fn render_snapshot_to_png(
+        self: &Rc<Self>,
+        out_path: PathBuf,
+        with_demo_notifs: bool,
+        with_demo_undo: bool,
+    ) {
         let saved_notifs = if with_demo_notifs {
             let prev = self.notifications.borrow().clone();
             let now = now_unix_secs();
@@ -750,28 +803,46 @@ impl LedgeController {
         } else {
             None
         };
+        let saved_undo = if with_demo_undo {
+            let mut st = self.state.borrow_mut();
+            let prev = st.undo_stack.clone();
+            st.undo_stack.push(vec![ShelfItem {
+                id: 999,
+                path: PathBuf::from("/tmp/slides.pdf"),
+                display_name: "slides.pdf".into(),
+                subtitle: "2.1 MB".into(),
+                kind: ItemKind::Document,
+                is_staged: false,
+                size_bytes: Some(2_100_000),
+            }]);
+            Some(prev)
+        } else {
+            None
+        };
         self.dispatch(Event::ShowRequested);
-        if with_demo_notifs {
-            // Re-apply demo notifications after ShowRequested's RefreshRecent.
-            let now = now_unix_secs();
-            *self.notifications.borrow_mut() = vec![
-                NotificationItem {
-                    id: "demo-1".into(),
-                    app_name: "Messages".into(),
-                    icon_name: "mail-unread-symbolic".into(),
-                    title: "Alex".into(),
-                    body: "Uploaded the updated deck, ready for review?".into(),
-                    timestamp_secs: now.saturating_sub(120),
-                },
-                NotificationItem {
-                    id: "demo-2".into(),
-                    app_name: "Firefox".into(),
-                    icon_name: "web-browser-symbolic".into(),
-                    title: "Download complete".into(),
-                    body: "quarterly-roadmap.pdf (4.2 MB)".into(),
-                    timestamp_secs: now.saturating_sub(540),
-                },
-            ];
+        if with_demo_notifs || with_demo_undo {
+            if with_demo_notifs {
+                // Re-apply demo notifications after ShowRequested's RefreshRecent.
+                let now = now_unix_secs();
+                *self.notifications.borrow_mut() = vec![
+                    NotificationItem {
+                        id: "demo-1".into(),
+                        app_name: "Messages".into(),
+                        icon_name: "mail-unread-symbolic".into(),
+                        title: "Alex".into(),
+                        body: "Uploaded the updated deck, ready for review?".into(),
+                        timestamp_secs: now.saturating_sub(120),
+                    },
+                    NotificationItem {
+                        id: "demo-2".into(),
+                        app_name: "Firefox".into(),
+                        icon_name: "web-browser-symbolic".into(),
+                        title: "Download complete".into(),
+                        body: "quarterly-roadmap.pdf (4.2 MB)".into(),
+                        timestamp_secs: now.saturating_sub(540),
+                    },
+                ];
+            }
             self.render();
         }
         let win = self.window.clone();
@@ -792,8 +863,11 @@ impl LedgeController {
             }
             if let Some(prev) = saved_notifs {
                 *ctrl.notifications.borrow_mut() = prev;
-                ctrl.render();
             }
+            if let Some(prev_undo) = saved_undo {
+                ctrl.state.borrow_mut().undo_stack = prev_undo;
+            }
+            ctrl.render();
             ctrl.dispatch(Event::HideRequested);
         });
     }
@@ -808,6 +882,7 @@ impl LedgeController {
     fn apply_effect(self: &Rc<Self>, effect: Effect) {
         match effect {
             Effect::ShowWindow { focus } => {
+                self.restore_window_input_region();
                 if focus {
                     self.window.present();
                 } else {
@@ -817,6 +892,19 @@ impl LedgeController {
             }
             Effect::HideWindow => {
                 self.window.set_visible(false);
+                self.restore_window_input_region();
+            }
+            Effect::TuckWindowForDrag => {
+                // Keep Wayland surface mapped so the active drag stays alive, while making the
+                // window drop-through so the user can drop anywhere underneath Ledge.
+                if let Some(surface) = self.window.surface() {
+                    let empty = cairo::Region::create();
+                    surface.set_input_region(&empty);
+                    self.window.queue_draw();
+                }
+            }
+            Effect::RestoreWindowInput => {
+                self.restore_window_input_region();
             }
             Effect::ScheduleAutoHide { delay_ms } => {
                 self.cancel_auto_hide();
@@ -846,13 +934,47 @@ impl LedgeController {
                 self.show_toast(&msg);
             }
             Effect::NotifyItemCount(count) => {
-                if let Some(action) = self
-                    .app
-                    .lookup_action("item-count")
-                    .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
-                {
-                    action.set_state(&(count as i32).to_variant());
+                self.set_action_state("item-count", &(count as i32).to_variant());
+            }
+            Effect::NotifyInternalDrag(active) => {
+                self.set_action_state("internal-drag", &active.to_variant());
+            }
+            Effect::NotifyPinned(pinned) => {
+                self.set_action_state("pinned", &pinned.to_variant());
+            }
+            Effect::CleanupStagedFiles(paths) => {
+                for p in paths {
+                    cleanup_staged_file(&p);
                 }
+            }
+        }
+    }
+
+    fn set_action_state(&self, name: &str, value: &glib::Variant) {
+        if let Some(action) = self
+            .app
+            .lookup_action(name)
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(value);
+        }
+    }
+
+    fn restore_window_input_region(&self) {
+        if let Some(surface) = self.window.surface() {
+            // Reset GDK/Wayland input region to NULL so the entire surface stays reactive at any
+            // size. Setting a fixed width x height rectangle while hidden/unmapped clamped to 1x1
+            // because widget width/height are 0 while hidden, making the whole window click-through.
+            // gdk4-rs 0.9 exposes set_input_region as non-nullable even though GTK4's Gdk-4.0.gir
+            // annotates region as nullable="1" allow-none="1".
+            unsafe {
+                gdk::ffi::gdk_surface_set_input_region(
+                    surface.to_glib_none().0,
+                    std::ptr::null_mut(),
+                );
+            }
+            if self.window.is_visible() {
+                self.window.queue_draw();
             }
         }
     }
@@ -922,7 +1044,11 @@ impl LedgeController {
 
         let hover_widget = widget.clone().upcast::<Widget>();
         let hw_enter = hover_widget.clone();
+        let c_enter = Rc::clone(self);
         target.connect_enter(move |_, _, _| {
+            if c_enter.state.borrow().is_dragging_from_shelf() {
+                return gdk::DragAction::empty();
+            }
             hw_enter.add_css_class("drop-hover");
             gdk::DragAction::COPY
         });
@@ -935,6 +1061,9 @@ impl LedgeController {
         let hw_drop = hover_widget;
         target.connect_drop(move |_, value, _, _| {
             hw_drop.remove_css_class("drop-hover");
+            if c.state.borrow().is_dragging_from_shelf() {
+                return false;
+            }
             if let Ok(file_list) = value.get::<gdk::FileList>() {
                 let mut added = false;
                 for file in file_list.files() {
@@ -991,7 +1120,11 @@ impl LedgeController {
 
         let hover_widget = widget.clone().upcast::<Widget>();
         let hw_enter = hover_widget.clone();
+        let c_enter = Rc::clone(self);
         target.connect_enter(move |_, _, _| {
+            if c_enter.state.borrow().is_dragging_from_shelf() {
+                return gdk::DragAction::empty();
+            }
             hw_enter.add_css_class("drop-hover");
             gdk::DragAction::COPY
         });
@@ -1004,6 +1137,9 @@ impl LedgeController {
         let hw_drop = hover_widget;
         target.connect_drop(move |_, value, _, _| {
             hw_drop.remove_css_class("drop-hover");
+            if c.state.borrow().is_dragging_from_shelf() {
+                return false;
+            }
             let mut saved_count = 0usize;
 
             if let Ok(file_list) = value.get::<gdk::FileList>() {
@@ -1054,9 +1190,17 @@ impl LedgeController {
     }
 
     fn render(self: &Rc<Self>) {
-        let (items, filter, pinned, is_drag_auto) = {
+        let (items, filter, pinned, is_drag_auto, internal_drag_active, can_undo, undo_tip) = {
             let st = self.state.borrow();
-            (st.items.clone(), st.filter, st.is_pinned(), st.is_drag_auto())
+            (
+                st.items.clone(),
+                st.filter,
+                st.is_pinned(),
+                st.is_drag_auto(),
+                st.internal_drag_active,
+                st.can_undo(),
+                st.undo_tooltip(),
+            )
         };
         let notifs = self.notifications.borrow().clone();
         let now = now_unix_secs();
@@ -1070,6 +1214,10 @@ impl LedgeController {
             self.badge_label.set_visible(true);
             self.clear_button.set_visible(true);
         }
+        self.undo_button.set_visible(can_undo);
+        if let Some(tip) = undo_tip {
+            self.undo_button.set_tooltip_text(Some(&tip));
+        }
         if notifs.is_empty() {
             self.notif_badge_label.set_visible(false);
         } else {
@@ -1080,6 +1228,13 @@ impl LedgeController {
             };
             self.notif_badge_label.set_text(&label);
             self.notif_badge_label.set_visible(true);
+        }
+
+        // Never rebuild notifications/shelf/recent child widgets while an internal DragSource is
+        // active: destroying the dragged widget cancels the drag, and resizing while tucked can
+        // cause GtkWindow to overwrite our empty click-through input region mid-drag.
+        if internal_drag_active {
+            return;
         }
 
         // Render live GNOME notifications section (hidden during active drag so drop targets stay top-most)
@@ -1134,6 +1289,7 @@ impl LedgeController {
         } else {
             if items.len() > 1 {
                 let all_paths: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+                let all_ids: Vec<u64> = items.iter().map(|i| i.id).collect();
                 let bar = GtkBox::new(Orientation::Horizontal, 6);
                 bar.add_css_class("ledge-drag-all");
                 let icon = Image::from_icon_name("edit-copy-symbolic");
@@ -1147,7 +1303,7 @@ impl LedgeController {
                 bar.append(&icon);
                 bar.append(&label);
                 bar.append(&grip);
-                self.attach_drag_source(&bar, all_paths, None);
+                self.attach_drag_source(&bar, all_paths, None, InternalDragSource::Shelf(all_ids));
                 self.shelf_box.append(&bar);
             }
 
@@ -1327,15 +1483,7 @@ impl LedgeController {
         {
             let c = Rc::clone(self);
             let id = item.id;
-            let staged_path = if item.is_staged {
-                Some(item.path.clone())
-            } else {
-                None
-            };
             rm_btn.connect_clicked(move |_| {
-                if let Some(p) = &staged_path {
-                    cleanup_staged_file(p);
-                }
                 c.dispatch(Event::ItemRemoved(id));
             });
         }
@@ -1344,7 +1492,12 @@ impl LedgeController {
         card.append(&reveal_btn);
         card.append(&rm_btn);
 
-        self.attach_drag_source(&card, vec![item.path.clone()], thumb.texture);
+        self.attach_drag_source(
+            &card,
+            vec![item.path.clone()],
+            thumb.texture,
+            InternalDragSource::Shelf(vec![item.id]),
+        );
         card
     }
 
@@ -1405,7 +1558,12 @@ impl LedgeController {
         row.append(&park_btn);
         row.append(&reveal_btn);
 
-        self.attach_drag_source(&row, vec![entry.path.clone()], thumb.texture);
+        self.attach_drag_source(
+            &row,
+            vec![entry.path.clone()],
+            thumb.texture,
+            InternalDragSource::Recent,
+        );
         row
     }
 
@@ -1429,8 +1587,7 @@ impl LedgeController {
             let key = (path.to_path_buf(), mtime);
             let cached = self.thumb_cache.borrow().get(&key).cloned();
             let texture = cached.or_else(|| {
-                let gfile = gio::File::for_path(path);
-                let tex = gdk::Texture::from_file(&gfile).ok()?;
+                let tex = load_thumbnail_texture(path)?;
                 self.thumb_cache.borrow_mut().insert(key, tex.clone());
                 Some(tex)
             });
@@ -1471,6 +1628,7 @@ impl LedgeController {
         widget: &impl IsA<Widget>,
         paths: Vec<PathBuf>,
         icon_texture: Option<gdk::Texture>,
+        source: InternalDragSource,
     ) {
         let drag_source = gtk4::DragSource::new();
         drag_source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
@@ -1488,17 +1646,38 @@ impl LedgeController {
             Some(gdk::ContentProvider::for_value(&list.to_value()))
         });
 
+        let drop_performed = Rc::new(Cell::new(false));
+        let cancelled = Rc::new(Cell::new(false));
+
         let c_begin = Rc::clone(self);
-        drag_source.connect_drag_begin(move |src, _drag| {
-            c_begin.dispatch(Event::InternalDragStarted);
+        let dp_begin = Rc::clone(&drop_performed);
+        let cn_begin = Rc::clone(&cancelled);
+        drag_source.connect_drag_begin(move |_src, drag| {
+            dp_begin.set(false);
+            cn_begin.set(false);
+            let dp_sig = Rc::clone(&dp_begin);
+            drag.connect_drop_performed(move |_| {
+                dp_sig.set(true);
+            });
+            c_begin.dispatch(Event::InternalDragStarted(source.clone()));
             if let Some(tex) = &icon_texture {
-                src.set_icon(Some(tex), 16, 16);
+                set_scaled_drag_icon(drag, tex);
             }
         });
 
+        let cn_cancel = Rc::clone(&cancelled);
+        drag_source.connect_drag_cancel(move |_src, _drag, _reason| {
+            cn_cancel.set(true);
+            false
+        });
+
         let c_end = Rc::clone(self);
-        drag_source.connect_drag_end(move |_src, _drag, _delete| {
-            c_end.dispatch(Event::InternalDragEnded);
+        let dp_end = Rc::clone(&drop_performed);
+        let cn_end = Rc::clone(&cancelled);
+        drag_source.connect_drag_end(move |_src, drag, _delete| {
+            let succeeded =
+                dp_end.get() || (!cn_end.get() && !drag.selected_action().is_empty());
+            c_end.dispatch(Event::InternalDragEnded { succeeded });
         });
 
         widget.add_controller(drag_source);
@@ -1508,6 +1687,68 @@ impl LedgeController {
 struct ThumbResult {
     widget: GtkBox,
     texture: Option<gdk::Texture>,
+}
+
+fn load_thumbnail_texture(path: &Path) -> Option<gdk::Texture> {
+    if let Ok(pb) = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(
+        path,
+        THUMB_DECODE_MAX_PX,
+        THUMB_DECODE_MAX_PX,
+        true,
+    ) {
+        let pb = pb.apply_embedded_orientation().unwrap_or(pb);
+        if let Some(tex) = texture_from_pixbuf(&pb) {
+            return Some(tex);
+        }
+    }
+    let gfile = gio::File::for_path(path);
+    gdk::Texture::from_file(&gfile).ok()
+}
+
+fn texture_from_pixbuf(pb: &gtk4::gdk_pixbuf::Pixbuf) -> Option<gdk::Texture> {
+    let w = pb.width();
+    let h = pb.height();
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    if pb.colorspace() == gtk4::gdk_pixbuf::Colorspace::Rgb && pb.bits_per_sample() == 8 {
+        let format = match (pb.n_channels(), pb.has_alpha()) {
+            (4, true) => Some(gdk::MemoryFormat::R8g8b8a8),
+            (4, false) => Some(gdk::MemoryFormat::R8g8b8x8),
+            (3, false) => Some(gdk::MemoryFormat::R8g8b8),
+            _ => None,
+        };
+        if let Some(fmt) = format {
+            let bytes = pb.read_pixel_bytes();
+            return Some(
+                gdk::MemoryTexture::new(w, h, fmt, &bytes, pb.rowstride() as usize).upcast(),
+            );
+        }
+    }
+    #[allow(deprecated)]
+    Some(gdk::Texture::for_pixbuf(pb))
+}
+
+fn set_scaled_drag_icon(drag: &gdk::Drag, tex: &gdk::Texture) {
+    let (w, h) = fit_drag_icon_size(tex.width(), tex.height(), DRAG_ICON_MAX_PX);
+    // Use Overlay with an explicit base size so GtkDragIcon's natural size stays strictly clamped
+    // to (w, h) logical px while rendering the 2x-decoded texture crisply on HiDPI displays.
+    let overlay = gtk4::Overlay::new();
+    overlay.add_css_class("ledge-drag-preview");
+    overlay.set_overflow(Overflow::Hidden);
+
+    let base = GtkBox::new(Orientation::Horizontal, 0);
+    base.set_size_request(w, h);
+    overlay.set_child(Some(&base));
+
+    let pic = Picture::for_paintable(tex);
+    pic.set_content_fit(ContentFit::Cover);
+    pic.set_can_shrink(true);
+    overlay.add_overlay(&pic);
+
+    let drag_icon = gtk4::DragIcon::for_drag(drag);
+    drag_icon.set_child(Some(&overlay));
+    drag.set_hotspot(w / 2, h / 2);
 }
 
 fn clear_box(container: &GtkBox) {

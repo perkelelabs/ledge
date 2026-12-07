@@ -11,3 +11,7 @@
     font-weight: 700;
     margin-left: 2px;
 }
+
+#panel .panel-button.clock-display.ledge-dnd-hover .clock {
+    box-shadow: inset 0 0 0 100px rgba(98, 160, 234, 0.34);
+}

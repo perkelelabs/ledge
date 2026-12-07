@@ -44,7 +44,7 @@ gsettings set "$KEYBINDING_SCHEMA" name "Toggle Ledge"
 gsettings set "$KEYBINDING_SCHEMA" command "$BIN_DST toggle"
 gsettings set "$KEYBINDING_SCHEMA" binding "<Alt>l"
 
-echo "==> Enabling GNOME Shell extension (requires relogin on Wayland if newly installed)..."
+echo "==> Enabling/reloading GNOME Shell extension (requires relogin on Wayland if newly installed)..."
 ENABLED_EXTS="$(gsettings get org.gnome.shell enabled-extensions)"
 if [[ "$ENABLED_EXTS" != *"$EXT_UUID"* ]]; then
     if [[ "$ENABLED_EXTS" == "@as []" || "$ENABLED_EXTS" == "[]" ]]; then
@@ -54,7 +54,12 @@ if [[ "$ENABLED_EXTS" != *"$EXT_UUID"* ]]; then
     fi
     gsettings set org.gnome.shell enabled-extensions "$UPDATED_EXTS"
 fi
-gnome-extensions enable "$EXT_UUID" 2>/dev/null || true
+if gnome-extensions info "$EXT_UUID" 2>/dev/null | grep -q "State: ACTIVE"; then
+    gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+    gnome-extensions enable "$EXT_UUID" 2>/dev/null || true
+else
+    gnome-extensions enable "$EXT_UUID" 2>/dev/null || true
+fi
 
 echo "Done! Ledge is installed:"
 echo "  Binary:    $BIN_DST"

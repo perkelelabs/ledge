@@ -87,6 +87,12 @@ pub struct ShelfItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InternalDragSource {
+    Shelf(Vec<u64>),
+    Recent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     ToggleRequested,
     ShowRequested,
@@ -96,8 +102,9 @@ pub enum Event {
     ExternalDragEnded,
     HoverEntered,
     HoverLeft,
-    InternalDragStarted,
-    InternalDragEnded,
+    InternalDragStarted(InternalDragSource),
+    InternalDragLeftWindow,
+    InternalDragEnded { succeeded: bool },
     PointerEntered,
     PointerLeft,
     AutoHideTimerFired,
@@ -114,6 +121,7 @@ pub enum Event {
     },
     ItemRemoved(u64),
     ShelfCleared,
+    UndoRequested,
     FilterSelected(RecentFilter),
 }
 
@@ -121,15 +129,22 @@ pub enum Event {
 pub enum Effect {
     ShowWindow { focus: bool },
     HideWindow,
+    TuckWindowForDrag,
+    RestoreWindowInput,
     ScheduleAutoHide { delay_ms: u32 },
     CancelAutoHide,
     RefreshRecent,
     Render,
     ShowToast(String),
     NotifyItemCount(usize),
+    NotifyInternalDrag(bool),
+    NotifyPinned(bool),
+    CleanupStagedFiles(Vec<PathBuf>),
 }
 
-pub const UNUSED_DRAG_HIDE_MS: u32 = 300;
+pub const MAX_UNDO_HISTORY: usize = 10;
+pub const UNUSED_DRAG_HIDE_MS: u32 = 100;
+pub const POINTER_LEAVE_HIDE_MS: u32 = 280;
 pub const HOVER_GRACE_HIDE_MS: u32 = 380;
 pub const FOLDER_DROP_HIDE_MS: u32 = 1400;
 
@@ -137,11 +152,17 @@ pub const FOLDER_DROP_HIDE_MS: u32 = 1400;
 pub struct ShelfState {
     pub visibility: Visibility,
     pub items: Vec<ShelfItem>,
+    pub undo_stack: Vec<Vec<ShelfItem>>,
     pub filter: RecentFilter,
     pub external_drag_active: bool,
     pub internal_drag_active: bool,
+    pub internal_drag_source: Option<InternalDragSource>,
+    pub internal_drag_left_window: bool,
+    pub internal_drag_dropped_on_self: bool,
+    pub internal_drag_dropped_on_folder: bool,
     pub pointer_inside: bool,
-    pub dropped_during_current_drag: bool,
+    pub dropped_on_shelf_during_current_drag: bool,
+    pub dropped_on_folder_during_current_drag: bool,
     next_id: u64,
 }
 
@@ -156,11 +177,17 @@ impl ShelfState {
         Self {
             visibility: Visibility::Hidden,
             items: Vec::new(),
+            undo_stack: Vec::new(),
             filter: RecentFilter::All,
             external_drag_active: false,
             internal_drag_active: false,
+            internal_drag_source: None,
+            internal_drag_left_window: false,
+            internal_drag_dropped_on_self: false,
+            internal_drag_dropped_on_folder: false,
             pointer_inside: false,
-            dropped_during_current_drag: false,
+            dropped_on_shelf_during_current_drag: false,
+            dropped_on_folder_during_current_drag: false,
             next_id: 1,
         }
     }
@@ -183,13 +210,58 @@ impl ShelfState {
         matches!(self.visibility, Visibility::Visible { pinned: true, .. })
     }
 
+    pub fn is_dragging_from_shelf(&self) -> bool {
+        self.internal_drag_active
+            && matches!(self.internal_drag_source, Some(InternalDragSource::Shelf(_)))
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn undo_tooltip(&self) -> Option<String> {
+        let batch = self.undo_stack.last()?;
+        if batch.len() == 1 {
+            Some(format!("Restore \"{}\" (Ctrl+Z)", batch[0].display_name))
+        } else {
+            Some(format!("Restore {} items (Ctrl+Z)", batch.len()))
+        }
+    }
+
+    fn push_undo_batch(&mut self, removed: Vec<ShelfItem>) -> Vec<PathBuf> {
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        self.undo_stack.push(removed);
+        let mut evicted_staged = Vec::new();
+        while self.undo_stack.len() > MAX_UNDO_HISTORY {
+            let evicted = self.undo_stack.remove(0);
+            for item in evicted {
+                if item.is_staged && !self.is_path_referenced(&item.path) {
+                    evicted_staged.push(item.path);
+                }
+            }
+        }
+        evicted_staged
+    }
+
+    fn is_path_referenced(&self, path: &Path) -> bool {
+        self.items.iter().any(|i| i.path == path)
+            || self
+                .undo_stack
+                .iter()
+                .any(|batch| batch.iter().any(|i| i.path == path))
+    }
+
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
         match event {
             Event::ToggleRequested => {
                 if self.is_visible() {
                     self.visibility = Visibility::Hidden;
+                    self.pointer_inside = false;
                     effects.push(Effect::CancelAutoHide);
+                    effects.push(Effect::NotifyPinned(false));
                     effects.push(Effect::HideWindow);
                 } else {
                     self.visibility = Visibility::Visible {
@@ -197,6 +269,7 @@ impl ShelfState {
                         pinned: false,
                     };
                     effects.push(Effect::CancelAutoHide);
+                    effects.push(Effect::NotifyPinned(false));
                     effects.push(Effect::RefreshRecent);
                     effects.push(Effect::Render);
                     effects.push(Effect::ShowWindow { focus: true });
@@ -209,6 +282,7 @@ impl ShelfState {
                     pinned,
                 };
                 effects.push(Effect::CancelAutoHide);
+                effects.push(Effect::NotifyPinned(pinned));
                 effects.push(Effect::RefreshRecent);
                 effects.push(Effect::Render);
                 effects.push(Effect::ShowWindow { focus: true });
@@ -216,7 +290,9 @@ impl ShelfState {
             Event::HideRequested => {
                 if self.is_visible() {
                     self.visibility = Visibility::Hidden;
+                    self.pointer_inside = false;
                     effects.push(Effect::CancelAutoHide);
+                    effects.push(Effect::NotifyPinned(false));
                     effects.push(Effect::HideWindow);
                 }
             }
@@ -228,6 +304,7 @@ impl ShelfState {
                         pinned: next_pinned,
                     };
                     effects.push(Effect::CancelAutoHide);
+                    effects.push(Effect::NotifyPinned(next_pinned));
                     effects.push(Effect::Render);
                 }
             }
@@ -236,13 +313,15 @@ impl ShelfState {
                     return effects;
                 }
                 self.external_drag_active = true;
-                self.dropped_during_current_drag = false;
+                self.dropped_on_shelf_during_current_drag = false;
+                self.dropped_on_folder_during_current_drag = false;
                 effects.push(Effect::CancelAutoHide);
                 if !self.is_visible() {
                     self.visibility = Visibility::Visible {
                         trigger: Trigger::DragAuto,
                         pinned: false,
                     };
+                    effects.push(Effect::NotifyPinned(false));
                     effects.push(Effect::RefreshRecent);
                     effects.push(Effect::Render);
                     effects.push(Effect::ShowWindow { focus: false });
@@ -254,11 +333,11 @@ impl ShelfState {
                 }
                 self.external_drag_active = false;
                 if let Visibility::Visible {
-                    trigger: Trigger::DragAuto,
+                    trigger: Trigger::DragAuto | Trigger::HoverAuto,
                     pinned: false,
                 } = self.visibility
                 {
-                    if self.dropped_during_current_drag && !self.items.is_empty() {
+                    if self.dropped_on_shelf_during_current_drag && !self.items.is_empty() {
                         // User parked something on the shelf: keep it visible so they can
                         // switch apps/workspaces and drag it back out.
                         self.visibility = Visibility::Visible {
@@ -267,8 +346,8 @@ impl ShelfState {
                         };
                         effects.push(Effect::CancelAutoHide);
                         effects.push(Effect::Render);
-                    } else if !self.pointer_inside && self.items.is_empty() {
-                        let delay_ms = if self.dropped_during_current_drag {
+                    } else if !self.pointer_inside {
+                        let delay_ms = if self.dropped_on_folder_during_current_drag {
                             FOLDER_DROP_HIDE_MS
                         } else {
                             UNUSED_DRAG_HIDE_MS
@@ -284,6 +363,7 @@ impl ShelfState {
                         trigger: Trigger::HoverAuto,
                         pinned: false,
                     };
+                    effects.push(Effect::NotifyPinned(false));
                     effects.push(Effect::RefreshRecent);
                     effects.push(Effect::Render);
                     effects.push(Effect::ShowWindow { focus: false });
@@ -298,7 +378,6 @@ impl ShelfState {
                     if !self.pointer_inside
                         && !self.external_drag_active
                         && !self.internal_drag_active
-                        && self.items.is_empty()
                     {
                         effects.push(Effect::ScheduleAutoHide {
                             delay_ms: HOVER_GRACE_HIDE_MS,
@@ -306,22 +385,91 @@ impl ShelfState {
                     }
                 }
             }
-            Event::InternalDragStarted => {
+            Event::InternalDragStarted(source) => {
                 self.internal_drag_active = true;
+                self.internal_drag_source = Some(source);
+                self.internal_drag_left_window = false;
+                self.internal_drag_dropped_on_self = false;
+                self.internal_drag_dropped_on_folder = false;
                 effects.push(Effect::CancelAutoHide);
+                effects.push(Effect::NotifyInternalDrag(true));
             }
-            Event::InternalDragEnded => {
+            Event::InternalDragLeftWindow => {
+                if self.internal_drag_active && self.is_visible() && !self.is_pinned() {
+                    self.internal_drag_left_window = true;
+                    effects.push(Effect::TuckWindowForDrag);
+                }
+            }
+            Event::InternalDragEnded { succeeded } => {
+                if !self.internal_drag_active {
+                    return effects;
+                }
                 self.internal_drag_active = false;
-                if let Visibility::Visible {
-                    trigger: Trigger::HoverAuto | Trigger::DragAuto,
-                    pinned: false,
-                } = self.visibility
-                {
-                    if !self.pointer_inside && !self.external_drag_active && self.items.is_empty() {
+                let source = self.internal_drag_source.take();
+                let left_window = self.internal_drag_left_window;
+                let dropped_on_self = self.internal_drag_dropped_on_self;
+                let dropped_on_folder = self.internal_drag_dropped_on_folder;
+                self.internal_drag_left_window = false;
+                self.internal_drag_dropped_on_self = false;
+                self.internal_drag_dropped_on_folder = false;
+                effects.push(Effect::NotifyInternalDrag(false));
+
+                // Empty dragged item(s) from the shelf when dropped into another app or quick folder.
+                if succeeded && !dropped_on_self {
+                    if let Some(InternalDragSource::Shelf(dragged_ids)) = source {
+                        let removed: Vec<ShelfItem> = self
+                            .items
+                            .iter()
+                            .filter(|i| dragged_ids.contains(&i.id))
+                            .cloned()
+                            .collect();
+                        if !removed.is_empty() {
+                            self.items.retain(|i| !dragged_ids.contains(&i.id));
+                            let evicted = self.push_undo_batch(removed);
+                            if !evicted.is_empty() {
+                                effects.push(Effect::CleanupStagedFiles(evicted));
+                            }
+                            effects.push(Effect::NotifyItemCount(self.items.len()));
+                            effects.push(Effect::Render);
+                        }
+                    }
+                }
+
+                if dropped_on_self {
+                    if left_window {
+                        effects.push(Effect::RestoreWindowInput);
+                    }
+                } else if dropped_on_folder {
+                    if left_window {
+                        effects.push(Effect::RestoreWindowInput);
+                    }
+                    if matches!(
+                        self.visibility,
+                        Visibility::Visible { pinned: false, .. }
+                    ) {
+                        self.visibility = Visibility::Visible {
+                            trigger: Trigger::DragAuto,
+                            pinned: false,
+                        };
                         effects.push(Effect::ScheduleAutoHide {
-                            delay_ms: UNUSED_DRAG_HIDE_MS,
+                            delay_ms: FOLDER_DROP_HIDE_MS,
                         });
                     }
+                } else if (succeeded || left_window) && !self.is_pinned() {
+                    if self.is_visible() {
+                        self.visibility = Visibility::Hidden;
+                        self.pointer_inside = false;
+                        effects.push(Effect::CancelAutoHide);
+                        effects.push(Effect::NotifyPinned(false));
+                        effects.push(Effect::HideWindow);
+                    }
+                } else if left_window {
+                    effects.push(Effect::RestoreWindowInput);
+                }
+
+                // Flush any UI updates deferred while internal_drag_active was true.
+                if self.is_visible() && !effects.contains(&Effect::Render) {
+                    effects.push(Effect::Render);
                 }
             }
             Event::PointerEntered => {
@@ -335,9 +483,9 @@ impl ShelfState {
                     pinned: false,
                 } = self.visibility
                 {
-                    if !self.external_drag_active && !self.internal_drag_active && self.items.is_empty() {
+                    if !self.external_drag_active && !self.internal_drag_active {
                         effects.push(Effect::ScheduleAutoHide {
-                            delay_ms: UNUSED_DRAG_HIDE_MS,
+                            delay_ms: POINTER_LEAVE_HIDE_MS,
                         });
                     }
                 }
@@ -351,9 +499,10 @@ impl ShelfState {
                     if !self.external_drag_active
                         && !self.internal_drag_active
                         && !self.pointer_inside
-                        && self.items.is_empty()
                     {
                         self.visibility = Visibility::Hidden;
+                        self.pointer_inside = false;
+                        effects.push(Effect::NotifyPinned(false));
                         effects.push(Effect::HideWindow);
                     }
                 }
@@ -365,7 +514,13 @@ impl ShelfState {
                 is_staged,
                 size_bytes,
             } => {
-                self.dropped_during_current_drag = true;
+                if self.is_dragging_from_shelf() {
+                    return effects;
+                }
+                if self.internal_drag_active {
+                    self.internal_drag_dropped_on_self = true;
+                }
+                self.dropped_on_shelf_during_current_drag = true;
                 // Deduplicate by exact path: move existing item to top instead of duplicating.
                 self.items.retain(|item| item.path != path);
                 let subtitle = build_subtitle(&path, kind, size_bytes, is_staged);
@@ -397,7 +552,10 @@ impl ShelfState {
                 folder_label,
                 count,
             } => {
-                self.dropped_during_current_drag = true;
+                self.dropped_on_folder_during_current_drag = true;
+                if self.internal_drag_active {
+                    self.internal_drag_dropped_on_folder = true;
+                }
                 let msg = if count <= 1 {
                     format!("Saved to {}", folder_label)
                 } else {
@@ -406,30 +564,68 @@ impl ShelfState {
                 effects.push(Effect::ShowToast(msg));
                 effects.push(Effect::RefreshRecent);
                 if let Visibility::Visible {
-                    trigger: Trigger::DragAuto,
+                    trigger: Trigger::DragAuto | Trigger::HoverAuto,
                     pinned: false,
                 } = self.visibility
                 {
-                    if self.items.is_empty() {
-                        effects.push(Effect::ScheduleAutoHide {
-                            delay_ms: FOLDER_DROP_HIDE_MS,
-                        });
-                    }
+                    effects.push(Effect::ScheduleAutoHide {
+                        delay_ms: FOLDER_DROP_HIDE_MS,
+                    });
                 }
             }
             Event::ItemRemoved(id) => {
-                let before = self.items.len();
-                self.items.retain(|i| i.id != id);
-                if self.items.len() != before {
+                let removed: Vec<ShelfItem> =
+                    self.items.iter().filter(|i| i.id == id).cloned().collect();
+                if !removed.is_empty() {
+                    self.items.retain(|i| i.id != id);
+                    let evicted = self.push_undo_batch(removed);
+                    if !evicted.is_empty() {
+                        effects.push(Effect::CleanupStagedFiles(evicted));
+                    }
                     effects.push(Effect::NotifyItemCount(self.items.len()));
                     effects.push(Effect::Render);
                 }
             }
             Event::ShelfCleared => {
                 if !self.items.is_empty() {
-                    self.items.clear();
+                    let removed = std::mem::take(&mut self.items);
+                    let evicted = self.push_undo_batch(removed);
+                    if !evicted.is_empty() {
+                        effects.push(Effect::CleanupStagedFiles(evicted));
+                    }
                     effects.push(Effect::NotifyItemCount(0));
                     effects.push(Effect::Render);
+                }
+            }
+            Event::UndoRequested => {
+                if let Some(batch) = self.undo_stack.pop() {
+                    let count = batch.len();
+                    let single_name = if count == 1 {
+                        Some(batch[0].display_name.clone())
+                    } else {
+                        None
+                    };
+                    // Restore items in their original order at the top of the shelf without duplicating paths.
+                    for item in batch.into_iter().rev() {
+                        self.items.retain(|existing| existing.path != item.path);
+                        let id = self.next_id;
+                        self.next_id += 1;
+                        self.items.insert(0, ShelfItem { id, ..item });
+                    }
+                    if matches!(self.visibility, Visibility::Visible { .. }) {
+                        self.visibility = Visibility::Visible {
+                            trigger: Trigger::Manual,
+                            pinned: self.is_pinned(),
+                        };
+                    }
+                    effects.push(Effect::CancelAutoHide);
+                    effects.push(Effect::NotifyItemCount(self.items.len()));
+                    effects.push(Effect::Render);
+                    let msg = match single_name {
+                        Some(name) => format!("Restored {}", name),
+                        None => format!("Restored {} items", count),
+                    };
+                    effects.push(Effect::ShowToast(msg));
                 }
             }
             Event::FilterSelected(filter) => {
@@ -536,6 +732,21 @@ pub fn format_relative_age(age_secs: u64) -> String {
     }
 }
 
+pub fn fit_drag_icon_size(src_w: i32, src_h: i32, max_px: i32) -> (i32, i32) {
+    let max_px = max_px.max(1);
+    if src_w <= 0 || src_h <= 0 {
+        return (max_px, max_px);
+    }
+    let min_px = 18.min(max_px);
+    if src_w >= src_h {
+        let h = ((src_h as f64 / src_w as f64) * max_px as f64).round() as i32;
+        (max_px, h.clamp(min_px, max_px))
+    } else {
+        let w = ((src_w as f64 / src_h as f64) * max_px as f64).round() as i32;
+        (w.clamp(min_px, max_px), max_px)
+    }
+}
+
 pub fn sanitize_filename(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -619,7 +830,7 @@ mod tests {
     #[test]
     fn internal_drag_does_not_trigger_external_drag_auto_show() {
         let mut s = ShelfState::new();
-        s.handle(Event::InternalDragStarted);
+        s.handle(Event::InternalDragStarted(InternalDragSource::Recent));
         let fx = s.handle(Event::ExternalDragStarted);
         assert!(fx.is_empty());
         assert!(!s.is_visible());
@@ -709,17 +920,194 @@ mod tests {
         let fx_enter_win = s.handle(Event::PointerEntered);
         assert!(fx_enter_win.contains(&Effect::CancelAutoHide));
 
-        // User drags a recent file out into another app and releases.
-        s.handle(Event::InternalDragStarted);
+        // User drags a recent file out into another app and drops it: closes immediately.
+        s.handle(Event::InternalDragStarted(InternalDragSource::Recent));
+        let fx_tuck = s.handle(Event::InternalDragLeftWindow);
+        assert!(fx_tuck.contains(&Effect::TuckWindowForDrag));
         s.handle(Event::PointerLeft);
-        let fx_done = s.handle(Event::InternalDragEnded);
-        assert!(fx_done.contains(&Effect::ScheduleAutoHide {
+        let fx_done = s.handle(Event::InternalDragEnded { succeeded: true });
+        assert!(!s.is_visible());
+        assert!(fx_done.contains(&Effect::HideWindow));
+    }
+
+    #[test]
+    fn dragging_from_shelf_empties_shelf_closes_and_supports_undo() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ExternalDragStarted);
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/deck.pdf"),
+            display_name: "deck.pdf".into(),
+            kind: ItemKind::Document,
+            is_staged: true,
+            size_bytes: Some(4096),
+        });
+        s.handle(Event::ExternalDragEnded);
+        assert!(s.is_visible());
+        assert_eq!(s.items.len(), 1);
+        let item_id = s.items[0].id;
+
+        // Drag out of shelf into another app: tucks when leaving, then empties & closes on drop.
+        s.handle(Event::InternalDragStarted(InternalDragSource::Shelf(vec![
+            item_id,
+        ])));
+        let fx_tuck = s.handle(Event::InternalDragLeftWindow);
+        assert!(fx_tuck.contains(&Effect::TuckWindowForDrag));
+        let fx_end = s.handle(Event::InternalDragEnded { succeeded: true });
+        assert!(!s.is_visible());
+        assert!(s.items.is_empty());
+        assert!(s.can_undo());
+        assert!(fx_end.contains(&Effect::NotifyItemCount(0)));
+        assert!(fx_end.contains(&Effect::HideWindow));
+        // Staged file must NOT be cleaned up while still in undo history.
+        assert!(!fx_end
+            .iter()
+            .any(|e| matches!(e, Effect::CleanupStagedFiles(_))));
+
+        // Re-open and Undo restores the shelf item.
+        s.handle(Event::HoverEntered);
+        let fx_undo = s.handle(Event::UndoRequested);
+        assert_eq!(s.items.len(), 1);
+        assert_eq!(s.items[0].display_name, "deck.pdf");
+        assert!(!s.can_undo());
+        assert!(fx_undo.contains(&Effect::NotifyItemCount(1)));
+        assert!(fx_undo.contains(&Effect::ShowToast("Restored deck.pdf".into())));
+    }
+
+    #[test]
+    fn cancelled_shelf_drag_keeps_item_but_closes_if_dragged_out() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ShowRequested);
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/photo.png"),
+            display_name: "photo.png".into(),
+            kind: ItemKind::Image,
+            is_staged: false,
+            size_bytes: Some(500),
+        });
+        let id = s.items[0].id;
+
+        // Cancel while still inside Ledge: stays open, keeps item.
+        s.handle(Event::InternalDragStarted(InternalDragSource::Shelf(vec![
+            id,
+        ])));
+        let fx_inside = s.handle(Event::InternalDragEnded { succeeded: false });
+        assert!(s.is_visible());
+        assert_eq!(s.items.len(), 1);
+        assert!(!fx_inside.contains(&Effect::HideWindow));
+
+        // Drag outside Ledge then cancel (Esc / NoTarget): keeps item, closes cleanly.
+        s.handle(Event::InternalDragStarted(InternalDragSource::Shelf(vec![
+            id,
+        ])));
+        s.handle(Event::InternalDragLeftWindow);
+        let fx_outside = s.handle(Event::InternalDragEnded { succeeded: false });
+        assert!(!s.is_visible());
+        assert_eq!(s.items.len(), 1);
+        assert!(fx_outside.contains(&Effect::HideWindow));
+    }
+
+    #[test]
+    fn dragging_all_from_shelf_and_undo_restores_order() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ShowRequested);
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/one.txt"),
+            display_name: "one.txt".into(),
+            kind: ItemKind::Text,
+            is_staged: false,
+            size_bytes: Some(10),
+        });
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/two.txt"),
+            display_name: "two.txt".into(),
+            kind: ItemKind::Text,
+            is_staged: false,
+            size_bytes: Some(20),
+        });
+        let ids: Vec<u64> = s.items.iter().map(|i| i.id).collect();
+        s.handle(Event::InternalDragStarted(InternalDragSource::Shelf(ids)));
+        s.handle(Event::InternalDragEnded { succeeded: true });
+        assert!(s.items.is_empty());
+        assert!(!s.is_visible());
+
+        s.handle(Event::ShowRequested);
+        s.handle(Event::UndoRequested);
+        assert_eq!(s.items.len(), 2);
+        assert_eq!(s.items[0].display_name, "two.txt");
+        assert_eq!(s.items[1].display_name, "one.txt");
+    }
+
+    #[test]
+    fn external_drag_away_closes_even_when_shelf_already_holds_previous_item() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ShowRequested);
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/old.txt"),
+            display_name: "old.txt".into(),
+            kind: ItemKind::Text,
+            is_staged: false,
+            size_bytes: Some(10),
+        });
+        s.handle(Event::HideRequested);
+        assert!(!s.is_visible());
+
+        // Later external drag opens Ledge, then user drags away without dropping.
+        s.handle(Event::ExternalDragStarted);
+        assert!(s.is_visible());
+        let fx_leave = s.handle(Event::ExternalDragEnded);
+        assert!(fx_leave.contains(&Effect::ScheduleAutoHide {
             delay_ms: UNUSED_DRAG_HIDE_MS
         }));
-
         let fx_hide = s.handle(Event::AutoHideTimerFired);
         assert!(!s.is_visible());
         assert!(fx_hide.contains(&Effect::HideWindow));
+        assert_eq!(s.items.len(), 1);
+    }
+
+    #[test]
+    fn dragging_recent_onto_shelf_keeps_window_open() {
+        let mut s = ShelfState::new();
+        s.handle(Event::HoverEntered);
+        s.handle(Event::InternalDragStarted(InternalDragSource::Recent));
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/recent.png"),
+            display_name: "recent.png".into(),
+            kind: ItemKind::Image,
+            is_staged: false,
+            size_bytes: Some(100),
+        });
+        let fx = s.handle(Event::InternalDragEnded { succeeded: true });
+        assert!(s.is_visible());
+        assert_eq!(s.items.len(), 1);
+        assert!(!fx.contains(&Effect::HideWindow));
+    }
+
+    #[test]
+    fn shelf_item_dropped_onto_own_shelf_is_ignored() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ShowRequested);
+        s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/keep.pdf"),
+            display_name: "keep.pdf".into(),
+            kind: ItemKind::Document,
+            is_staged: false,
+            size_bytes: Some(100),
+        });
+        let id = s.items[0].id;
+        s.handle(Event::InternalDragStarted(InternalDragSource::Shelf(vec![
+            id,
+        ])));
+        let fx_self = s.handle(Event::ItemDroppedOnShelf {
+            path: PathBuf::from("/tmp/keep.pdf"),
+            display_name: "keep.pdf".into(),
+            kind: ItemKind::Document,
+            is_staged: false,
+            size_bytes: Some(100),
+        });
+        assert!(fx_self.is_empty());
+        s.handle(Event::InternalDragEnded { succeeded: false });
+        assert_eq!(s.items.len(), 1);
+        assert!(s.is_visible());
     }
 
     #[test]
@@ -730,6 +1118,57 @@ mod tests {
         assert!(s.is_pinned());
         let fx = s.handle(Event::ExternalDragEnded);
         assert!(!fx.iter().any(|e| matches!(e, Effect::ScheduleAutoHide { .. })));
+    }
+
+    #[test]
+    fn hiding_resets_pointer_inside_for_subsequent_drag_auto_hide() {
+        let mut s = ShelfState::new();
+        s.handle(Event::HoverEntered);
+        s.handle(Event::PointerEntered);
+        s.handle(Event::HideRequested);
+        assert!(!s.is_visible());
+        assert!(!s.pointer_inside);
+
+        // Next drag-auto open/leave should still schedule auto-hide cleanly.
+        s.handle(Event::ExternalDragStarted);
+        let fx = s.handle(Event::ExternalDragEnded);
+        assert!(fx.contains(&Effect::ScheduleAutoHide {
+            delay_ms: UNUSED_DRAG_HIDE_MS
+        }));
+    }
+
+    #[test]
+    fn hover_auto_then_external_drag_without_drop_auto_hides() {
+        let mut s = ShelfState::new();
+        s.handle(Event::HoverEntered);
+        s.handle(Event::HoverLeft);
+        s.handle(Event::ExternalDragStarted);
+        let fx = s.handle(Event::ExternalDragEnded);
+        assert!(fx.contains(&Effect::ScheduleAutoHide {
+            delay_ms: UNUSED_DRAG_HIDE_MS
+        }));
+        let fx_hide = s.handle(Event::AutoHideTimerFired);
+        assert!(!s.is_visible());
+        assert!(fx_hide.contains(&Effect::HideWindow));
+    }
+
+    #[test]
+    fn reentering_drag_before_auto_hide_cancels_hide() {
+        let mut s = ShelfState::new();
+        s.handle(Event::ExternalDragStarted);
+        let fx_leave = s.handle(Event::ExternalDragEnded);
+        assert!(fx_leave.contains(&Effect::ScheduleAutoHide {
+            delay_ms: UNUSED_DRAG_HIDE_MS
+        }));
+
+        let fx_reenter = s.handle(Event::ExternalDragStarted);
+        assert!(fx_reenter.contains(&Effect::CancelAutoHide));
+        assert!(s.is_visible());
+
+        // Stale timer firing while re-engaged must not hide Ledge.
+        let fx_timer = s.handle(Event::AutoHideTimerFired);
+        assert!(fx_timer.is_empty());
+        assert!(s.is_visible());
     }
 
     #[test]
@@ -793,5 +1232,19 @@ mod tests {
     fn sanitize_filename_strips_bad_chars() {
         assert_eq!(sanitize_filename("  foo/bar\\baz.png ", "clip.txt"), "foo-bar-baz.png");
         assert_eq!(sanitize_filename("...///...", "clip.txt"), "clip.txt");
+    }
+
+    #[test]
+    fn fit_drag_icon_size_preserves_aspect_and_clamps() {
+        // Wide screenshot (e.g. 2622x1206 -> 72x33)
+        assert_eq!(fit_drag_icon_size(2622, 1206, 72), (72, 33));
+        // Square image
+        assert_eq!(fit_drag_icon_size(144, 144, 72), (72, 72));
+        // Tall portrait image (9:16 -> 41x72)
+        assert_eq!(fit_drag_icon_size(1080, 1920, 72), (41, 72));
+        // Extreme panorama clamps minor axis so icon stays visible
+        assert_eq!(fit_drag_icon_size(4000, 100, 72), (72, 18));
+        // Invalid dimensions fall back safely
+        assert_eq!(fit_drag_icon_size(0, 0, 72), (72, 72));
     }
 }

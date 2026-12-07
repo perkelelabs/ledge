@@ -25,7 +25,15 @@ fn main() -> glib::ExitCode {
     if let Some(cmd) = args.get(1).map(|s| s.as_str()) {
         if matches!(
             cmd,
-            "toggle" | "show" | "hide" | "drag-enter" | "drag-leave" | "hover-enter" | "hover-leave"
+            "toggle"
+                | "show"
+                | "hide"
+                | "drag-enter"
+                | "drag-leave"
+                | "hover-enter"
+                | "hover-leave"
+                | "internal-drag-out"
+                | "undo"
         ) {
             if activate_remote_action(cmd) {
                 return glib::ExitCode::SUCCESS;
@@ -112,10 +120,35 @@ fn main() -> glib::ExitCode {
         });
         app.add_action(&hover_leave);
     }
+    {
+        let ctrl_ref = Rc::clone(&controller);
+        let internal_drag_out = gio::SimpleAction::new("internal-drag-out", None);
+        internal_drag_out.connect_activate(move |_, _| {
+            if let Some(c) = ctrl_ref.borrow().as_ref() {
+                c.dispatch(Event::InternalDragLeftWindow);
+            }
+        });
+        app.add_action(&internal_drag_out);
+    }
+    {
+        let ctrl_ref = Rc::clone(&controller);
+        let undo = gio::SimpleAction::new("undo", None);
+        undo.connect_activate(move |_, _| {
+            if let Some(c) = ctrl_ref.borrow().as_ref() {
+                c.dispatch(Event::UndoRequested);
+            }
+        });
+        app.add_action(&undo);
+    }
 
-    // Stateful action reflecting held item count so the GNOME Shell extension can display a badge.
+    // Stateful actions read by the GNOME Shell extension for badge, drag-out tucking, and pin state.
     let item_count = gio::SimpleAction::new_stateful("item-count", None, &0i32.to_variant());
     app.add_action(&item_count);
+    let internal_drag_state =
+        gio::SimpleAction::new_stateful("internal-drag", None, &false.to_variant());
+    app.add_action(&internal_drag_state);
+    let pinned_state = gio::SimpleAction::new_stateful("pinned", None, &false.to_variant());
+    app.add_action(&pinned_state);
 
     {
         let ctrl_ref = Rc::clone(&controller);
@@ -148,6 +181,8 @@ fn main() -> glib::ExitCode {
                     Some("drag-leave") => c.dispatch(Event::ExternalDragEnded),
                     Some("hover-enter") => c.dispatch(Event::HoverEntered),
                     Some("hover-leave") => c.dispatch(Event::HoverLeft),
+                    Some("internal-drag-out") => c.dispatch(Event::InternalDragLeftWindow),
+                    Some("undo") => c.dispatch(Event::UndoRequested),
                     Some("add") => {
                         for raw in cli_args.iter().skip(2) {
                             let p = PathBuf::from(raw);
@@ -165,8 +200,15 @@ fn main() -> glib::ExitCode {
                     }
                     Some("snapshot") => {
                         if let Some(out) = cli_args.get(2) {
-                            let with_demo_notifs = cli_args.get(3).map(|s| s.as_str()) == Some("--demo-notifs");
-                            c.render_snapshot_to_png(PathBuf::from(out), with_demo_notifs);
+                            let with_demo_notifs =
+                                cli_args.iter().skip(3).any(|s| s == "--demo-notifs");
+                            let with_demo_undo =
+                                cli_args.iter().skip(3).any(|s| s == "--demo-undo");
+                            c.render_snapshot_to_png(
+                                PathBuf::from(out),
+                                with_demo_notifs,
+                                with_demo_undo,
+                            );
                         }
                     }
                     Some("clear") => {
